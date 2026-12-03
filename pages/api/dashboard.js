@@ -80,11 +80,15 @@ async function getMetaInsights(cfg, level, startDate, endDate, { withReach = tru
     filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ALL_STATUSES[level] }]),
     limit: 500, access_token: cfg.metaToken,
   };
-  // 먼저 한 번에 조회 (호출 수 최소화) → 메타가 "데이터가 너무 많다"(1487534)고 거절할 때만 31일 단위로 나눔
-  try {
-    return await fetchMetaPages(url, { ...baseParams, time_range: JSON.stringify({ since: startDate, until: endDate }) });
-  } catch (e) {
-    if (e?.response?.data?.error?.error_subcode !== 1487534) throw e;
+  // 캠페인·세트 단위나 짧은 기간은 한 번에 조회 (호출 수 최소화)
+  // 광고 단위 + 45일 초과는 메타가 오래 붙잡다 거절(1487534)하므로 처음부터 31일 단위로 나눔
+  const days = (new Date(endDate) - new Date(startDate)) / 86400000 + 1;
+  if (!(level === 'ad' && days > 45)) {
+    try {
+      return await fetchMetaPages(url, { ...baseParams, time_range: JSON.stringify({ since: startDate, until: endDate }) });
+    } catch (e) {
+      if (e?.response?.data?.error?.error_subcode !== 1487534) throw e;
+    }
   }
   const ranges = splitRange31(startDate, endDate);
   const chunks = [];
