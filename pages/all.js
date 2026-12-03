@@ -46,6 +46,16 @@ function getPrevRange(s,e) {
   return [fmtDate(ps),fmtDate(pe)];
 }
 
+// 비교 기간: 'prev' = 바로 앞 같은 일수 / 'yoy' = 전년 같은 기간
+function shiftYear(s) {
+  const [y, m, d] = s.split('-').map(Number);
+  const last = new Date(Date.UTC(y - 1, m, 0)).getUTCDate(); // 2/29 → 2/28
+  return `${y - 1}-${String(m).padStart(2, '0')}-${String(Math.min(d, last)).padStart(2, '0')}`;
+}
+function getCompareRange(s, e, mode) {
+  return mode === 'yoy' ? [shiftYear(s), shiftYear(e)] : getPrevRange(s, e);
+}
+
 const krw = n => n?'₩'+Math.round(n).toLocaleString('ko-KR'):'₩0';
 const krwShort = n => {
   if (!n) return '₩0';
@@ -97,6 +107,8 @@ export default function AllBrandsPage() {
   const [customStart, setCustomStart] = useState('');
   const [customEnd, setCustomEnd] = useState('');
   const [compare, setCompare] = useState(true);
+  const [compareMode, setCompareMode] = useState('prev'); // prev | yoy
+  const reqRef = useRef(0);
   const [level, setLevel] = useState('campaign');
   const [sortKey, setSortKey] = useState('spend');
   const [copying, setCopying] = useState(false);
@@ -117,10 +129,12 @@ export default function AllBrandsPage() {
 
   const load = useCallback(async () => {
     const [start, end] = getRange();
-    if (!start || !end) return;
+    if (!start || !end || start > end) return;
+    const my = ++reqRef.current;                 // 마지막 요청만 반영
+    const stale = () => my !== reqRef.current;
     setLoading(true); setError('');
     try {
-      const [ps, pe] = getPrevRange(start, end);
+      const [ps, pe] = getCompareRange(start, end, compareMode);
       const results = await Promise.all(BRAND_LIST.map(async b => {
         const [curR, dailyR, prevR] = await Promise.all([
           fetch(`/api/dashboard?brand=${b.id}&startDate=${start}&endDate=${end}&level=${level}`).then(r=>r.json()),
@@ -132,18 +146,22 @@ export default function AllBrandsPage() {
         if (curR.error) throw new Error(`[${b.name}] ${curR.error}`);
         return { b, curR, dailyR, prevR };
       }));
+      if (stale()) return;
 
       const cur = {}, prev = {}, daily = {};
       results.forEach(({ b, curR, dailyR, prevR }) => {
-        cur[b.id] = { rows: curR.data || [], adRevenue: curR.adRevenue || 0, viralRevenue: curR.viralRevenue || 0 };
+        cur[b.id] = { rows: curR.data || [], adRevenue: curR.adRevenue || 0, viralRevenue: curR.viralRevenue || 0, unmatched: curR.unmatchedRevenue || 0 };
         daily[b.id] = dailyR.daily || [];
         if (prevR && !prevR.error) prev[b.id] = { rows: prevR.data || [], adRevenue: prevR.adRevenue || 0, viralRevenue: prevR.viralRevenue || 0 };
       });
       setByBrand(cur); setPrevByBrand(prev); setDailyByBrand(daily);
       setLastUpdated(new Date().toLocaleTimeString('ko-KR'));
-    } catch (e) { setError(e.message); }
-    finally { setLoading(false); }
-  }, [getRange, level, compare]);
+    } catch (e) {
+      if (stale()) return;
+      setError(e.message); setByBrand({}); setPrevByBrand({}); setDailyByBrand({}); // 실패 시 이전 숫자 남기지 않기
+    }
+    finally { if (!stale()) setLoading(false); }
+  }, [getRange, level, compare, compareMode]);
 
   useEffect(() => { if (authed) load(); }, [authed, load]);
 
@@ -151,7 +169,7 @@ export default function AllBrandsPage() {
   if (!authed) { if (typeof window !== 'undefined') router.replace('/'); return null; }
 
   const [rangeStart, rangeEnd] = getRange();
-  const [prevStart, prevEnd] = rangeStart && rangeEnd ? getPrevRange(rangeStart, rangeEnd) : ['',''];
+  const [prevStart, prevEnd] = rangeStart && rangeEnd ? getCompareRange(rangeStart, rangeEnd, compareMode) : ['',''];
   const dateRangeLabel = rangeStart === rangeEnd ? rangeStart : `${rangeStart} ~ ${rangeEnd}`;
 
   // ── 브랜드별 집계 ──────────────────────────────────────────────
@@ -166,6 +184,8 @@ export default function AllBrandsPage() {
       brand: b,
       spend: t.spend, revenue,
       roas: t.spend > 0 ? Math.round(revenue / t.spend * 1000) / 10 : 0,
+      daRoas: t.spend > 0 ? Math.round((d?.adRevenue || 0) / t.spend * 1000) / 10 : 0,
+      unmatched: d?.unmatched || 0,
       reach: t.reach, impressions: t.impressions, clicks: t.clicks,
       adRevenue: d?.adRevenue || 0, viralRevenue: d?.viralRevenue || 0,
       prevSpend: pt ? pt.spend : null,
@@ -175,11 +195,12 @@ export default function AllBrandsPage() {
   });
 
   const total = stats.reduce((a, s) => ({
-    spend: a.spend + s.spend, revenue: a.revenue + s.revenue,
+    spend: a.spend + s.spend, revenue: a.revenue + s.revenue, adRevenue: a.adRevenue + s.adRevenue,
     reach: a.reach + s.reach, impressions: a.impressions + s.impressions, clicks: a.clicks + s.clicks,
     prevSpend: a.prevSpend + (s.prevSpend || 0), prevRevenue: a.prevRevenue + (s.prevRevenue || 0),
-  }), { spend:0, revenue:0, reach:0, impressions:0, clicks:0, prevSpend:0, prevRevenue:0 });
+  }), { spend:0, revenue:0, adRevenue:0, reach:0, impressions:0, clicks:0, prevSpend:0, prevRevenue:0 });
   total.roas = total.spend > 0 ? Math.round(total.revenue / total.spend * 1000) / 10 : 0;
+  total.daRoas = total.spend > 0 ? Math.round(total.adRevenue / total.spend * 1000) / 10 : 0;
   total.prevRoas = total.prevSpend > 0 ? Math.round(total.prevRevenue / total.prevSpend * 1000) / 10 : null;
 
   // ── 차트 데이터 ────────────────────────────────────────────────
@@ -303,7 +324,14 @@ export default function AllBrandsPage() {
               </div>
             )}
             <div className="ml-auto flex items-center gap-3 shrink-0">
-              <span className="text-sm text-gray-500 font-medium whitespace-nowrap">이전 기간 비교</span>
+              {compare&&(
+                <select value={compareMode} onChange={e=>setCompareMode(e.target.value)}
+                  className="border border-gray-300 rounded-lg px-2 py-1 text-sm text-gray-600 bg-white">
+                  <option value="prev">직전 기간</option>
+                  <option value="yoy">전년 같은 기간</option>
+                </select>
+              )}
+              <span className="text-sm text-gray-500 font-medium whitespace-nowrap">비교</span>
               <button onClick={()=>setCompare(!compare)}
                 className={`relative w-12 h-6 rounded-full transition-colors ${compare?'':'bg-gray-300'}`}
                 style={compare?{background:INK}:{}}>
@@ -361,6 +389,7 @@ export default function AllBrandsPage() {
                   <span className={`text-3xl ${roasCls(total.roas)}`}>{total.roas}%</span>
                   {compare&&<Delta curr={total.roas} prev={total.prevRoas} type="pct"/>}
                 </div>
+                <p className="text-sm text-gray-400 mt-1">DA 기준 ROAS <b className={roasCls(total.daRoas)}>{total.daRoas}%</b> <span className="text-xs">(광고매출÷광고비)</span></p>
               </div>
             </div>
             <div className="grid grid-cols-4 gap-6 mt-6 pt-5 border-t border-gray-100">
@@ -413,9 +442,14 @@ export default function AllBrandsPage() {
                   </div>
                   <div className="pt-3 border-t border-gray-100 space-y-2">
                     <div className="flex items-center justify-between text-sm">
-                      <span className="text-gray-400">├ DA 광고 매출</span>
+                      <span className="text-gray-400">├ DA 광고 매출 <span className="text-xs">(DA ROAS {s.daRoas}%)</span></span>
                       <span className="text-gray-600 font-semibold">{krw(s.adRevenue)}</span>
                     </div>
+                    {s.unmatched>0&&(
+                      <div className="flex items-center justify-between text-xs text-gray-400 pl-4">
+                        <span>└ 이 중 소재 미연결 (표에 안 잡힘)</span><span>{krw(s.unmatched)}</span>
+                      </div>
+                    )}
                     <div className="flex items-center justify-between text-sm">
                       <span className="text-gray-400">└ SNS 바이럴 매출</span>
                       <span className="text-gray-600 font-semibold">{krw(s.viralRevenue)}</span>

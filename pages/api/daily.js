@@ -59,7 +59,7 @@ export default async function handler(req, res) {
           dimensionFilter: {
             filter: { fieldName: 'sessionSourceMedium', stringFilter: { matchType: 'FULL_REGEXP', value: SNS_REGEX } },
           },
-          limit: 5000,
+          limit: 100000, // 장기간 조회 시 5000행에서 잘려 날짜가 빠지던 문제
         },
         { headers: { Authorization: `Bearer ${ga4Token}` }, timeout: 30000 }
       ),

@@ -4,9 +4,15 @@
  */
 import axios from 'axios';
 import { resolveBrand, SNS_REGEX } from '../../lib/brandEnv';
-import { parseUtm, matchRevenue, getAdLinkTags } from '../../lib/ga4Match';
+import { parseUtm, allocateRevenue, getAdLinkTags } from '../../lib/ga4Match';
 
 const META_BASE = 'https://graph.facebook.com/v20.0';
+const BASE_STATUSES = ['ACTIVE','PAUSED','DELETED','ARCHIVED','IN_PROCESS','WITH_ISSUES'];
+const ALL_STATUSES = {
+  campaign: BASE_STATUSES,
+  adset: [...BASE_STATUSES, 'CAMPAIGN_PAUSED'],
+  ad: [...BASE_STATUSES, 'CAMPAIGN_PAUSED', 'ADSET_PAUSED', 'DISAPPROVED', 'PENDING_REVIEW', 'PREAPPROVED', 'PENDING_BILLING_INFO'],
+};
 
 async function getGA4AccessToken() {
   const { GA4_CLIENT_ID, GA4_CLIENT_SECRET, GA4_REFRESH_TOKEN } = process.env;
@@ -35,11 +41,12 @@ async function getMetaInsights(cfg, level, startDate, endDate) {
     ...(level === 'ad' ? ['ad_id','ad_name'] : []),
     'spend','reach','impressions','inline_link_clicks',
   ].join(',');
+  // 상태 무관 전부 (꺼진·삭제·보관 포함) — 과거 기간 광고비가 빠지지 않게. 단위별 광고비 합계가 일치해야 함
   const statusField = { campaign:'campaign.effective_status', adset:'adset.effective_status', ad:'ad.effective_status' }[level];
   return fetchMetaPages(`${META_BASE}/act_${cfg.adAccountId}/insights`, {
     level, fields,
     time_range: JSON.stringify({ since: startDate, until: endDate }),
-    filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ['ACTIVE'] }]),
+    filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ALL_STATUSES[level] }]),
     limit: 100, access_token: cfg.metaToken,
   });
 }
@@ -170,23 +177,30 @@ async function getAdsetBudgets(cfg) {
   return Object.fromEntries(adsets.map(a => [a.id, parseInt(a.daily_budget) || 0]));
 }
 
+// 캠페인/소재별 GA4 매출 — 카드의 'DA 광고매출'과 같은 기준(SNS 소스 + cpm/paid 매체)만 사용
 async function getGA4Revenue(cfg, startDate, endDate, ga4Token) {
   const { data } = await axios.post(
     `https://analyticsdata.googleapis.com/v1beta/properties/${cfg.ga4PropertyId}:runReport`,
     {
       dateRanges: [{ startDate, endDate }],
-      dimensions: [{ name: 'sessionCampaignName' }, { name: 'sessionManualAdContent' }],
+      dimensions: [{ name: 'sessionCampaignName' }, { name: 'sessionManualAdContent' }, { name: 'sessionSourceMedium' }],
       metrics: [{ name: 'purchaseRevenue' }],
+      dimensionFilter: { filter: { fieldName: 'sessionSourceMedium', stringFilter: { matchType: 'FULL_REGEXP', value: SNS_REGEX } } },
+      limit: 100000,
     },
     { headers: { Authorization: `Bearer ${ga4Token}` }, timeout: 30000 }
   );
-  return (data.rows || [])
-    .filter(r => r.dimensionValues[0].value !== '(not set)' || r.dimensionValues[1].value !== '(not set)')
-    .map(r => ({
-      campaign: r.dimensionValues[0].value,
-      ad: r.dimensionValues[1].value,
-      revenue: parseFloat(r.metricValues[0].value) || 0,
-    }));
+  const agg = {};
+  (data.rows || []).forEach(r => {
+    const medium = (r.dimensionValues[2].value.toLowerCase().split(' / ')[1] || '');
+    if (!(medium.includes('cpm') || medium.includes('paid'))) return;
+    const rev = parseFloat(r.metricValues[0].value) || 0;
+    if (!rev) return;
+    const k = r.dimensionValues[0].value + '\u0001' + r.dimensionValues[1].value;
+    agg[k] = agg[k] || { campaign: r.dimensionValues[0].value, ad: r.dimensionValues[1].value, revenue: 0 };
+    agg[k].revenue += rev;
+  });
+  return Object.values(agg);
 }
 
 async function getGA4RevenueSplit(cfg, startDate, endDate, ga4Token) {
@@ -241,12 +255,13 @@ export default async function handler(req, res) {
     ]);
 
     const linkTags = await getAdLinkTags(adInsights.map(a => a.ad_id), cfg.metaToken);
-    const adWithRevenue = adInsights.map(ad => {
-      const revenue = matchRevenue(ga4Data,
-        { campaignName: ad.campaign_name, adName: ad.ad_name, adId: ad.ad_id },
-        parseUtm(linkTags[ad.ad_id]));
-      return { ...ad, revenue };
-    });
+    const utmByAd = Object.fromEntries(Object.entries(linkTags).map(([id, t]) => [id, parseUtm(t)]));
+    const alloc = allocateRevenue(ga4Data,
+      adInsights.map(ad => ({ adId: ad.ad_id, campaignName: ad.campaign_name, adName: ad.ad_name, spend: parseFloat(ad.spend) || 0 })),
+      utmByAd);
+    const adWithRevenue = adInsights.map(ad => ({ ...ad, revenue: alloc.byAd[ad.ad_id] || 0 }));
+    // DA 광고매출 중 어떤 광고에도 연결 못 한 금액 (UTM 누락·이름 불일치) — 표 합계 + 이 금액 = DA 광고매출(±GA4 반올림)
+    const unmatchedRevenue = Math.round(alloc.unmatched);
 
     if (level === 'ad') {
       const data = adWithRevenue.map(ad => ({
@@ -262,7 +277,7 @@ export default async function handler(req, res) {
         videoId: thumbnails[ad.ad_id]?.videoId || null,
         permalink: thumbnails[ad.ad_id]?.permalink || null,
       }));
-      return res.json({ data, ...revenueSplit });
+      return res.json({ data, ...revenueSplit, unmatchedRevenue });
     }
 
     const levelInsights = await getMetaInsights(cfg, level, startDate, endDate);
@@ -285,7 +300,7 @@ export default async function handler(req, res) {
         thumbnail: null,
       };
     });
-    res.json({ data, ...revenueSplit });
+    res.json({ data, ...revenueSplit, unmatchedRevenue });
   } catch (err) {
     console.error('[dashboard API error]', err?.response?.data || err.message);
     res.status(500).json({ error: err?.response?.data?.error?.message || err?.message || '오류 발생' });

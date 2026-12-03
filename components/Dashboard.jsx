@@ -39,6 +39,15 @@ function getPrevRange(s,e) {
   const pe=new Date(sd-86400000),ps=new Date(pe-(days-1)*86400000);
   return [fmtDate(ps),fmtDate(pe)];
 }
+// 비교 기간: 'prev' = 바로 앞 같은 일수 / 'yoy' = 전년 같은 기간
+function shiftYear(s) {
+  const [y, m, d] = s.split('-').map(Number);
+  const last = new Date(Date.UTC(y - 1, m, 0)).getUTCDate(); // 2/29 → 2/28
+  return `${y - 1}-${String(m).padStart(2, '0')}-${String(Math.min(d, last)).padStart(2, '0')}`;
+}
+function getCompareRange(s, e, mode) {
+  return mode === 'yoy' ? [shiftYear(s), shiftYear(e)] : getPrevRange(s, e);
+}
 function sortByCampaign(arr) {
   return [...arr].sort((a, b) => {
     const ca = campaignOrder(a.campaignName || a.name);
@@ -390,6 +399,9 @@ export default function Dashboard({ brand }) {
     try{sessionStorage.setItem('dash_range',JSON.stringify({preset,customStart,customEnd}));}catch{}
   },[rangeRestored,preset,customStart,customEnd]);
   const [compare,setCompare]=useState(false);
+  const [compareMode,setCompareMode]=useState('prev'); // prev | yoy
+  const [unmatched,setUnmatched]=useState(0);
+  const reqRef=useRef(0);
   const [tab,setTab]=useState('campaign');
   const [adsetSubTab,setAdsetSubTab]=useState('adset');
   const [selectedAdsets,setSelectedAdsets]=useState([]);
@@ -412,22 +424,30 @@ export default function Dashboard({ brand }) {
 
   const load=useCallback(async()=>{
     const [start,end]=getRange();
-    if(!start||!end) return;
+    if(!start||!end||start>end) return;
+    const my=++reqRef.current;              // 마지막 요청만 화면에 반영 (늦게 온 이전 응답이 덮어쓰지 않게)
+    const stale=()=>my!==reqRef.current;
     setLoading(true);setError('');
     try {
       const r=await fetch(`/api/dashboard?brand=${brand.id}&startDate=${start}&endDate=${end}&level=${tab}`);
       const j=await r.json();
+      if(stale()) return;
       if(j.error) throw new Error(j.error);
-      setData(sortByCampaign(j.data||[]));setAdRevenue(j.adRevenue||0);setViralRevenue(j.viralRevenue||0);
+      setData(sortByCampaign(j.data||[]));setAdRevenue(j.adRevenue||0);setViralRevenue(j.viralRevenue||0);setUnmatched(j.unmatchedRevenue||0);
       if(compare){
-        const [ps,pe]=getPrevRange(start,end);
+        const [ps,pe]=getCompareRange(start,end,compareMode);
         const pr=await fetch(`/api/dashboard?brand=${brand.id}&startDate=${ps}&endDate=${pe}&level=${tab}`);
         const pj=await pr.json();
+        if(stale()) return;
         setPrevData(sortByCampaign(pj.data||[]));setPrevAdRevenue(pj.adRevenue||0);setPrevViralRevenue(pj.viralRevenue||0);
       } else {setPrevData([]);setPrevAdRevenue(0);setPrevViralRevenue(0);}
       setLastUpdated(new Date().toLocaleTimeString('ko-KR'));
-    } catch(e){setError(e.message);} finally{setLoading(false);}
-  },[getRange,tab,compare,brand.id]);
+    } catch(e){
+      if(stale()) return;
+      // 실패하면 이전 기간 숫자를 남기지 않고 비움
+      setError(e.message);setData([]);setAdRevenue(0);setViralRevenue(0);setUnmatched(0);setPrevData([]);setPrevAdRevenue(0);setPrevViralRevenue(0);
+    } finally{ if(!stale()) setLoading(false); }
+  },[getRange,tab,compare,compareMode,brand.id]);
 
   useEffect(()=>{if(!rangeRestored) return;load();setSelectedAdsets(pendingAdsetsRef.current||[]);pendingAdsetsRef.current=null;},[load,rangeRestored]);
 
@@ -442,11 +462,13 @@ export default function Dashboard({ brand }) {
 
   const totals={...sumRows(data)};
   totals.roas=totals.spend>0?Math.round((adRevenue+viralRevenue)/totals.spend*1000)/10:0;
+  totals.daRoas=totals.spend>0?Math.round(adRevenue/totals.spend*1000)/10:0;
   const prevTotals={...sumRows(prevData)};
   prevTotals.roas=prevTotals.spend>0?Math.round((prevAdRevenue+prevViralRevenue)/prevTotals.spend*1000)/10:0;
+  prevTotals.daRoas=prevTotals.spend>0?Math.round(prevAdRevenue/prevTotals.spend*1000)/10:0;
 
   const [rangeStart,rangeEnd]=getRange();
-  const [prevStart,prevEnd]=rangeStart&&rangeEnd?getPrevRange(rangeStart,rangeEnd):['',''];
+  const [prevStart,prevEnd]=rangeStart&&rangeEnd?getCompareRange(rangeStart,rangeEnd,compareMode):['',''];
   const dateRangeLabel=rangeStart===rangeEnd?rangeStart:`${rangeStart} ~ ${rangeEnd}`;
 
   const copyOverview = async () => {
@@ -567,7 +589,14 @@ export default function Dashboard({ brand }) {
               </div>
             )}
             <div className="ml-auto flex items-center gap-3 shrink-0">
-              <span className="text-sm text-gray-500 font-medium whitespace-nowrap">이전 기간 비교</span>
+              {compare&&(
+                <select value={compareMode} onChange={e=>setCompareMode(e.target.value)}
+                  className="border border-gray-300 rounded-lg px-2 py-1 text-sm text-gray-600 bg-white">
+                  <option value="prev">직전 기간</option>
+                  <option value="yoy">전년 같은 기간</option>
+                </select>
+              )}
+              <span className="text-sm text-gray-500 font-medium whitespace-nowrap">비교</span>
               <button onClick={()=>setCompare(!compare)}
                 className={`relative w-12 h-6 rounded-full transition-colors ${compare?'':'bg-gray-300'}`}
                 style={compare?{background:BC}:{}}>
@@ -604,10 +633,11 @@ export default function Dashboard({ brand }) {
               {copying?'⏳':'📋'} {copying?'캡처 중…':'COPY'}
             </button>
           </div>
-          <div className="grid grid-cols-3 gap-4">
+          <div className="grid grid-cols-4 gap-4">
             <Card brand={brand} label="광고비 (Meta)" value={krw(totals.spend)} curr={totals.spend} prev={compare?prevTotals.spend:undefined} loading={loading} deltaType="currency"/>
             <Card brand={brand} label="총 매출 (GA4·SNS)" value={krw(adRevenue+viralRevenue)} curr={adRevenue+viralRevenue} prev={compare?prevAdRevenue+prevViralRevenue:undefined} loading={loading} deltaType="currency"/>
-            <Card brand={brand} label="ROAS" value={`${totals.roas}%`} curr={totals.roas} prev={compare?prevTotals.roas:undefined} isRoas roasVal={totals.roas} loading={loading} deltaType="pct"/>
+            <Card brand={brand} label="통합 ROAS (DA+바이럴)" value={`${totals.roas}%`} curr={totals.roas} prev={compare?prevTotals.roas:undefined} isRoas roasVal={totals.roas} loading={loading} deltaType="pct"/>
+            <Card brand={brand} label="DA ROAS (광고매출÷광고비)" value={`${totals.daRoas}%`} curr={totals.daRoas} prev={compare?prevTotals.daRoas:undefined} isRoas roasVal={totals.daRoas} loading={loading} deltaType="pct"/>
           </div>
           <div className="grid grid-cols-4 gap-4 mt-4">
             <Card brand={brand} label="도달" value={num(totals.reach)} curr={totals.reach} prev={compare?prevTotals.reach:undefined} loading={loading} deltaType="number"/>
@@ -619,7 +649,7 @@ export default function Dashboard({ brand }) {
             <SectionLabel>자사몰 (GA4) 매출 개요 — SNS 채널 기준 (fb / insta / ig)</SectionLabel>
             <div className="grid grid-cols-2 gap-4">
               <div onClick={()=>router.push(`/${brand.id}/da-revenue?start=${rangeStart}&end=${rangeEnd}`)} className="cursor-pointer hover:shadow-md transition-shadow">
-                <Card brand={brand} label="📣 DA 광고 매출  →" value={krw(adRevenue)} curr={adRevenue} prev={compare?prevAdRevenue:undefined} loading={loading} accent sub="클릭하면 상세 보기" deltaType="currency"/>
+                <Card brand={brand} label="📣 DA 광고 매출  →" value={krw(adRevenue)} curr={adRevenue} prev={compare?prevAdRevenue:undefined} loading={loading} accent sub={unmatched>0?`클릭하면 상세 보기 · 이 중 소재 미연결 ${krw(unmatched)} (UTM 누락·이름 불일치)`:'클릭하면 상세 보기'} deltaType="currency"/>
               </div>
               <div onClick={()=>router.push(`/${brand.id}/viral-revenue?start=${rangeStart}&end=${rangeEnd}`)} className="cursor-pointer hover:shadow-md transition-shadow">
                 <Card brand={brand} label="📱 SNS 바이럴 매출  →" value={krw(viralRevenue)} curr={viralRevenue} prev={compare?prevViralRevenue:undefined} loading={loading} accent sub="클릭하면 상세 보기" deltaType="currency"/>

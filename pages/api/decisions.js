@@ -8,7 +8,8 @@
  * - 참고: 메타 픽셀 ROAS, 빈도(피로도)
  */
 import axios from 'axios';
-import { parseUtm, matchRows, matchRevenue } from '../../lib/ga4Match';
+import { parseUtm, matchRows, allocateRevenue } from '../../lib/ga4Match';
+import { SNS_REGEX } from '../../lib/brandEnv';
 import { resolveBrand } from '../../lib/brandEnv';
 import { BRANDS } from '../../lib/brands';
 
@@ -104,25 +105,31 @@ async function getBudgets(cfg) {
 }
 
 // GA4 매출 (캠페인+콘텐츠 차원) — 대시보드와 같은 매칭 규칙
+// 대시보드와 같은 기준: SNS 소스 + 유료 매체(cpm/paid)만. 캠페인+콘텐츠별로 합산
 async function getGA4Rows(cfg, startDate, endDate, ga4Token) {
   const { data } = await axios.post(
     `https://analyticsdata.googleapis.com/v1beta/properties/${cfg.ga4PropertyId}:runReport`,
     {
       dateRanges: [{ startDate, endDate }],
-      dimensions: [{ name: 'sessionCampaignName' }, { name: 'sessionManualAdContent' }],
+      dimensions: [{ name: 'sessionCampaignName' }, { name: 'sessionManualAdContent' }, { name: 'sessionSourceMedium' }],
       metrics: [{ name: 'purchaseRevenue' }, { name: 'sessions' }],
-      limit: 5000,
+      dimensionFilter: { filter: { fieldName: 'sessionSourceMedium', stringFilter: { matchType: 'FULL_REGEXP', value: SNS_REGEX } } },
+      limit: 100000,
     },
     { headers: { Authorization: `Bearer ${ga4Token}` }, timeout: 30000 }
   );
-  return (data.rows || [])
-    .filter(r => r.dimensionValues[0].value !== '(not set)' || r.dimensionValues[1].value !== '(not set)')
-    .map(r => ({
-      campaign: r.dimensionValues[0].value,
-      ad: r.dimensionValues[1].value,
-      revenue: parseFloat(r.metricValues[0].value) || 0,
-      sessions: parseInt(r.metricValues[1]?.value) || 0,
-    }));
+  const agg = {};
+  (data.rows || []).forEach(r => {
+    const [c, a, sm] = r.dimensionValues.map(d => d.value);
+    if (c === '(not set)' && a === '(not set)') return;
+    const medium = sm.toLowerCase().split(' / ')[1] || '';
+    if (!(medium.includes('cpm') || medium.includes('paid'))) return;
+    const k = c + '\u0001' + a;
+    agg[k] = agg[k] || { campaign: c, ad: a, revenue: 0, sessions: 0 };
+    agg[k].revenue += parseFloat(r.metricValues[0].value) || 0;
+    agg[k].sessions += parseInt(r.metricValues[1]?.value) || 0;
+  });
+  return Object.values(agg);
 }
 
 const roas = (rev, spend) => (spend > 0 ? Math.round((rev / spend) * 1000) / 10 : 0);
@@ -176,16 +183,22 @@ export default async function handler(req, res) {
       adsetAdCount[a.adsetId] = (adsetAdCount[a.adsetId] || 0) + 1;
     });
 
+    // GA4 매출은 광고마다 한 번씩만 배분 (같은 이름 소재 중복 집계 방지 — 대시보드와 동일 방식)
+    const utmByAd = Object.fromEntries(adsFull.map(a => [a.adId, parseUtm((adTags[a.adId] || {}).tags)]));
+    const allocFull = allocateRevenue(ga4Full, adsFull, utmByAd).byAd;
+    const allocA = allocateRevenue(ga4A, adsA.map(a => ({ ...adsFull.find(f => f.adId === a.adId), ...a })).filter(a => a.adName), utmByAd).byAd;
+    const allocB = allocateRevenue(ga4B, adsB.map(a => ({ ...adsFull.find(f => f.adId === a.adId), ...a })).filter(a => a.adName), utmByAd).byAd;
+
     const items = adsFull.map(ad => {
       const adMeta = adTags[ad.adId] || {};
-      const utm = parseUtm(adMeta.tags);
-      const revenue = matchRevenue(ga4Full, ad, utm);
+      const utm = utmByAd[ad.adId];
+      const revenue = allocFull[ad.adId] || 0;
       const r = roas(revenue, ad.spend);
       const pixelRoas = roas(ad.pixelRevenue, ad.spend);
 
       const adA = aById[ad.adId], adB = bById[ad.adId];
-      const revA = adA ? matchRevenue(ga4A, { ...ad, ...adA }, utm) : 0;
-      const revB = adB ? matchRevenue(ga4B, { ...ad, ...adB }, utm) : 0;
+      const revA = adA ? (allocA[ad.adId] || 0) : 0;
+      const revB = adB ? (allocB[ad.adId] || 0) : 0;
       const roasA = adA ? roas(revA, adA.spend) : null;
       const roasB = adB ? roas(revB, adB.spend) : null;
 
