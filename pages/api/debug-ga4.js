@@ -34,6 +34,18 @@ export default async function handler(req, res) {
 
   try {
     const token = await getGA4AccessToken();
+    // mode=monthly — 월별 전체 / SNS 세션·매출 (데이터 빈 구간 진단용)
+    if (req.query.mode === 'monthly') {
+      const q = (extra) => runReport(cfg.ga4PropertyId, token, {
+        dateRanges: [{ startDate, endDate }], dimensions: [{ name: 'yearMonth' }],
+        metrics: [{ name: 'sessions' }, { name: 'purchaseRevenue' }, { name: 'ecommercePurchases' }], ...extra, limit: 1000,
+      });
+      const [all, sns] = await Promise.all([q({}), q({ dimensionFilter: { filter: { fieldName: 'sessionSourceMedium', stringFilter: { matchType: 'FULL_REGEXP', value: SNS_REGEX } } } })]);
+      const m = {};
+      (all.rows || []).forEach(r => { m[r.dimensionValues[0].value] = { month: r.dimensionValues[0].value, sessions: +r.metricValues[0].value, revenue: Math.round(+r.metricValues[1].value), purchases: +r.metricValues[2].value }; });
+      (sns.rows || []).forEach(r => { const k = r.dimensionValues[0].value; m[k] = m[k] || { month: k }; m[k].snsSessions = +r.metricValues[0].value; m[k].snsRevenue = Math.round(+r.metricValues[1].value); });
+      return res.status(200).json({ property: cfg.ga4PropertyId, months: Object.values(m).sort((a, b) => a.month.localeCompare(b.month)) });
+    }
     const filter = {
       filter: { fieldName: 'sessionSourceMedium', stringFilter: { matchType: 'FULL_REGEXP', value: SNS_REGEX } },
     };
