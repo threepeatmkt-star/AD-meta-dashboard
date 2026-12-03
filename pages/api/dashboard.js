@@ -270,16 +270,24 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: `환경변수 미설정: ${cfg.missing.join(', ')}` });
 
   try {
+    const t0 = Date.now(); const timing = {};
+    const lap = k => { timing[k] = Date.now() - t0; };
     const ga4Token = await getGA4AccessToken();
-    const [adInsights, ga4Data, revenueSplit, thumbnails, budgets] = await Promise.all([
-      getMetaInsights(cfg, 'ad', startDate, endDate, { withReach: level === 'ad' }),
-      getGA4Revenue(cfg, startDate, endDate, ga4Token),
+    const [adInsights, ga4Data, revenueSplit, thumbnails, budgets, levelInsightsPre] = await Promise.all([
+      getMetaInsights(cfg, 'ad', startDate, endDate, { withReach: level === 'ad' }).then(r => (lap('metaAd'), r)),
+      getGA4Revenue(cfg, startDate, endDate, ga4Token).then(r => (lap('ga4'), r)),
       getGA4RevenueSplit(cfg, startDate, endDate, ga4Token),
       level === 'ad' ? getMetaCreatives(cfg) : Promise.resolve({}),
       level === 'adset' ? getAdsetBudgets(cfg) : Promise.resolve({}),
+      level !== 'ad' ? getMetaInsights(cfg, level, startDate, endDate).then(r => (lap('metaLevel'), r)) : Promise.resolve(null),
     ]);
 
-    const linkTags = await getAdLinkTags(adInsights.map(a => a.ad_id), cfg.metaToken);
+    // 링크 UTM은 이름·ID로 바로 안 붙는 GA4 매출이 있을 때, 그 후보가 될 광고만 조회 (속도)
+    const directKeys = new Set(ga4Data.map(g => g.ad));
+    const needUtm = ga4Data.some(g => !adInsights.some(a => a.ad_id === g.ad || a.ad_name === g.ad));
+    const tagTargets = needUtm ? adInsights.filter(a => !directKeys.has(a.ad_name) && !directKeys.has(a.ad_id) && (parseFloat(a.spend) || 0) > 0) : [];
+    const linkTags = tagTargets.length ? await getAdLinkTags(tagTargets.map(a => a.ad_id), cfg.metaToken) : {};
+    lap('linkTags');
     const utmByAd = Object.fromEntries(Object.entries(linkTags).map(([id, t]) => [id, parseUtm(t)]));
     const alloc = allocateRevenue(ga4Data,
       adInsights.map(ad => ({ adId: ad.ad_id, campaignName: ad.campaign_name, adName: ad.ad_name, spend: parseFloat(ad.spend) || 0 })),
@@ -287,6 +295,7 @@ export default async function handler(req, res) {
     const adWithRevenue = adInsights.map(ad => ({ ...ad, revenue: alloc.byAd[ad.ad_id] || 0 }));
     // DA 광고매출 중 어떤 광고에도 연결 못 한 금액 (UTM 누락·이름 불일치) — 표 합계 + 이 금액 = DA 광고매출(±GA4 반올림)
     const unmatchedRevenue = Math.round(alloc.unmatched);
+    const dbg = req.query.debug ? { timing, ads: adInsights.length, tagTargets: tagTargets.length } : undefined;
 
     if (level === 'ad') {
       const data = adWithRevenue.map(ad => ({
@@ -302,10 +311,10 @@ export default async function handler(req, res) {
         videoId: thumbnails[ad.ad_id]?.videoId || null,
         permalink: thumbnails[ad.ad_id]?.permalink || null,
       }));
-      return res.json({ data, ...revenueSplit, unmatchedRevenue });
+      return res.json({ data, ...revenueSplit, unmatchedRevenue, dbg });
     }
 
-    const levelInsights = await getMetaInsights(cfg, level, startDate, endDate);
+    const levelInsights = levelInsightsPre;
     const revenueMap = {};
     adWithRevenue.forEach(ad => {
       const key = level === 'adset' ? ad.adset_id : ad.campaign_id;
@@ -325,7 +334,7 @@ export default async function handler(req, res) {
         thumbnail: null,
       };
     });
-    res.json({ data, ...revenueSplit, unmatchedRevenue });
+    res.json({ data, ...revenueSplit, unmatchedRevenue, dbg });
   } catch (err) {
     console.error('[dashboard API error]', err?.response?.data || err.message);
     res.status(req.query.debug ? 200 : 500).json({ error: err?.response?.data?.error?.message || err?.message || '오류 발생', where: err?.config?.url?.split('?')[0]?.slice(-60), detail: req.query.debug ? { ...(err?.response?.data?.error || {}), params: err?.config?.params && { ...err.config.params, access_token: undefined } } : undefined });
