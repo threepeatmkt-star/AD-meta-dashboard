@@ -23,13 +23,16 @@ async function getGA4AccessToken() {
   return data.access_token;
 }
 
+// 페이지 넘김은 paging.next URL 대신 원래 파라미터 + after 커서로 다시 요청
+// (삭제·보관 상태 필터가 들어간 next URL은 메타가 'Invalid parameter'로 거절함)
 async function fetchMetaPages(url, params) {
   const all = [];
-  let res = await axios.get(url, { params, timeout: 30000 });
-  all.push(...(res.data.data || []));
-  while (res.data.paging?.next) {
-    res = await axios.get(res.data.paging.next, { timeout: 30000 });
+  let after;
+  for (let i = 0; i < 200; i++) {
+    const res = await axios.get(url, { params: { ...params, ...(after ? { after } : {}) }, timeout: 60000 });
     all.push(...(res.data.data || []));
+    after = res.data.paging?.next ? res.data.paging?.cursors?.after : null;
+    if (!after) break;
   }
   return all;
 }
@@ -47,7 +50,7 @@ async function getMetaInsights(cfg, level, startDate, endDate) {
     level, fields,
     time_range: JSON.stringify({ since: startDate, until: endDate }),
     filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ALL_STATUSES[level] }]),
-    limit: 100, access_token: cfg.metaToken,
+    limit: 500, access_token: cfg.metaToken,
   });
 }
 
