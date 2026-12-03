@@ -303,6 +303,6 @@ export default async function handler(req, res) {
     res.json({ data, ...revenueSplit, unmatchedRevenue });
   } catch (err) {
     console.error('[dashboard API error]', err?.response?.data || err.message);
-    res.status(500).json({ error: err?.response?.data?.error?.message || err?.message || '오류 발생' });
+    res.status(req.query.debug ? 200 : 500).json({ error: err?.response?.data?.error?.message || err?.message || '오류 발생', where: err?.config?.url?.split('?')[0]?.slice(-60) });
   }
 }
