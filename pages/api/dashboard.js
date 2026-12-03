@@ -52,6 +52,19 @@ async function fetchInsightsAsync(url, params) {
   return fetchMetaPages(`${META_BASE}/${id}/insights`, { access_token: params.access_token, limit: 500 });
 }
 
+// 긴 기간은 31일 단위로 나눠 동시에 조회한 뒤 합침 (메타가 큰 동기 조회를 거절·지연시키는 문제)
+function splitRange31(startDate, endDate) {
+  const out = [];
+  let s = new Date(startDate + 'T00:00:00Z');
+  const e = new Date(endDate + 'T00:00:00Z');
+  while (s <= e) {
+    const c = new Date(Math.min(e.getTime(), s.getTime() + 30 * 86400000));
+    out.push([s.toISOString().slice(0, 10), c.toISOString().slice(0, 10)]);
+    s = new Date(c.getTime() + 86400000);
+  }
+  return out;
+}
+
 async function getMetaInsights(cfg, level, startDate, endDate, { withReach = true } = {}) {
   const fields = [
     'campaign_id','campaign_name',
@@ -62,18 +75,29 @@ async function getMetaInsights(cfg, level, startDate, endDate, { withReach = tru
   // 상태 무관 전부 (꺼진·삭제·보관 포함) — 과거 기간 광고비가 빠지지 않게. 단위별 광고비 합계가 일치해야 함
   const statusField = { campaign:'campaign.effective_status', adset:'adset.effective_status', ad:'ad.effective_status' }[level];
   const url = `${META_BASE}/act_${cfg.adAccountId}/insights`;
-  const params = {
-    level, fields,
-    time_range: JSON.stringify({ since: startDate, until: endDate }),
-    filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ALL_STATUSES[level] }]),
-    limit: 500, access_token: cfg.metaToken,
-  };
-  try {
-    return await fetchMetaPages(url, params);
-  } catch (e) {
-    if (e?.response?.data?.error?.error_subcode === 1487534) return fetchInsightsAsync(url, params);
-    throw e;
+  const ranges = splitRange31(startDate, endDate);
+  const chunks = [];
+  for (let i = 0; i < ranges.length; i += 4) {
+    chunks.push(...await Promise.all(ranges.slice(i, i + 4).map(([since, until]) => fetchMetaPages(url, {
+      level, fields,
+      time_range: JSON.stringify({ since, until }),
+      filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ALL_STATUSES[level] }]),
+      limit: 500, access_token: cfg.metaToken,
+    }))));
   }
+  if (chunks.length === 1) return chunks[0];
+  // 같은 캠페인/세트/광고 합치기 (도달은 기간별 합 — 기간이 길면 실제보다 크게 나올 수 있음)
+  const idKey = { campaign: 'campaign_id', adset: 'adset_id', ad: 'ad_id' }[level];
+  const m = new Map();
+  chunks.flat().forEach(r => {
+    const k = r[idKey];
+    const cur = m.get(k);
+    if (!cur) { m.set(k, { ...r }); return; }
+    ['spend', 'reach', 'impressions', 'inline_link_clicks'].forEach(f => {
+      if (r[f] != null) cur[f] = String((parseFloat(cur[f]) || 0) + (parseFloat(r[f]) || 0));
+    });
+  });
+  return [...m.values()];
 }
 
 // 비디오 ID → 고화질 썸네일 + 재생 소스
