@@ -6,6 +6,8 @@ import axios from 'axios';
 import { resolveBrand, SNS_REGEX } from '../../lib/brandEnv';
 import { parseUtm, allocateRevenue, getAdLinkTags } from '../../lib/ga4Match';
 
+export const config = { maxDuration: 60 };
+
 const META_BASE = 'https://graph.facebook.com/v20.0';
 const BASE_STATUSES = ['ACTIVE','PAUSED','DELETED','ARCHIVED','IN_PROCESS','WITH_ISSUES'];
 const ALL_STATUSES = {
@@ -37,21 +39,41 @@ async function fetchMetaPages(url, params) {
   return all;
 }
 
-async function getMetaInsights(cfg, level, startDate, endDate) {
+// 큰 조회(긴 기간 × 많은 광고)는 메타가 동기 조회를 거절(subcode 1487534) → 비동기 리포트로 재시도
+async function fetchInsightsAsync(url, params) {
+  const { data: job } = await axios.post(url, null, { params, timeout: 30000 });
+  const id = job.report_run_id;
+  for (let i = 0; i < 50; i++) {
+    await new Promise(r => setTimeout(r, i < 5 ? 1000 : 2000));
+    const { data: st } = await axios.get(`${META_BASE}/${id}`, { params: { access_token: params.access_token }, timeout: 15000 });
+    if (st.async_status === 'Job Completed') break;
+    if (st.async_status === 'Job Failed' || st.async_status === 'Job Skipped') throw new Error('메타 비동기 리포트 실패');
+  }
+  return fetchMetaPages(`${META_BASE}/${id}/insights`, { access_token: params.access_token, limit: 500 });
+}
+
+async function getMetaInsights(cfg, level, startDate, endDate, { withReach = true } = {}) {
   const fields = [
     'campaign_id','campaign_name',
     ...(level !== 'campaign' ? ['adset_id','adset_name'] : []),
     ...(level === 'ad' ? ['ad_id','ad_name'] : []),
-    'spend','reach','impressions','inline_link_clicks',
+    'spend', ...(withReach ? ['reach'] : []), 'impressions','inline_link_clicks',
   ].join(',');
   // 상태 무관 전부 (꺼진·삭제·보관 포함) — 과거 기간 광고비가 빠지지 않게. 단위별 광고비 합계가 일치해야 함
   const statusField = { campaign:'campaign.effective_status', adset:'adset.effective_status', ad:'ad.effective_status' }[level];
-  return fetchMetaPages(`${META_BASE}/act_${cfg.adAccountId}/insights`, {
+  const url = `${META_BASE}/act_${cfg.adAccountId}/insights`;
+  const params = {
     level, fields,
     time_range: JSON.stringify({ since: startDate, until: endDate }),
     filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ALL_STATUSES[level] }]),
     limit: 500, access_token: cfg.metaToken,
-  });
+  };
+  try {
+    return await fetchMetaPages(url, params);
+  } catch (e) {
+    if (e?.response?.data?.error?.error_subcode === 1487534) return fetchInsightsAsync(url, params);
+    throw e;
+  }
 }
 
 // 비디오 ID → 고화질 썸네일 + 재생 소스
@@ -250,7 +272,7 @@ export default async function handler(req, res) {
   try {
     const ga4Token = await getGA4AccessToken();
     const [adInsights, ga4Data, revenueSplit, thumbnails, budgets] = await Promise.all([
-      getMetaInsights(cfg, 'ad', startDate, endDate),
+      getMetaInsights(cfg, 'ad', startDate, endDate, { withReach: level === 'ad' }),
       getGA4Revenue(cfg, startDate, endDate, ga4Token),
       getGA4RevenueSplit(cfg, startDate, endDate, ga4Token),
       level === 'ad' ? getMetaCreatives(cfg) : Promise.resolve({}),
