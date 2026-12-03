@@ -92,8 +92,8 @@ async function getMetaInsights(cfg, level, startDate, endDate, { withReach = tru
   }
   const ranges = splitRange31(startDate, endDate);
   const chunks = [];
-  for (let i = 0; i < ranges.length; i += 4) {
-    chunks.push(...await Promise.all(ranges.slice(i, i + 4).map(([since, until]) =>
+  for (let i = 0; i < ranges.length; i += 13) { // 1년치(12~13구간)를 한 번에 — 함수 시간 제한(약 10초) 안에 끝내기
+    chunks.push(...await Promise.all(ranges.slice(i, i + 13).map(([since, until]) =>
       fetchMetaPages(url, { ...baseParams, time_range: JSON.stringify({ since, until }) }))));
   }
   if (chunks.length === 1) return chunks[0];
