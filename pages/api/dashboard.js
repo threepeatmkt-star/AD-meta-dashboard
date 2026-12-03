@@ -75,15 +75,22 @@ async function getMetaInsights(cfg, level, startDate, endDate, { withReach = tru
   // 상태 무관 전부 (꺼진·삭제·보관 포함) — 과거 기간 광고비가 빠지지 않게. 단위별 광고비 합계가 일치해야 함
   const statusField = { campaign:'campaign.effective_status', adset:'adset.effective_status', ad:'ad.effective_status' }[level];
   const url = `${META_BASE}/act_${cfg.adAccountId}/insights`;
+  const baseParams = {
+    level, fields,
+    filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ALL_STATUSES[level] }]),
+    limit: 500, access_token: cfg.metaToken,
+  };
+  // 먼저 한 번에 조회 (호출 수 최소화) → 메타가 "데이터가 너무 많다"(1487534)고 거절할 때만 31일 단위로 나눔
+  try {
+    return await fetchMetaPages(url, { ...baseParams, time_range: JSON.stringify({ since: startDate, until: endDate }) });
+  } catch (e) {
+    if (e?.response?.data?.error?.error_subcode !== 1487534) throw e;
+  }
   const ranges = splitRange31(startDate, endDate);
   const chunks = [];
   for (let i = 0; i < ranges.length; i += 4) {
-    chunks.push(...await Promise.all(ranges.slice(i, i + 4).map(([since, until]) => fetchMetaPages(url, {
-      level, fields,
-      time_range: JSON.stringify({ since, until }),
-      filtering: JSON.stringify([{ field: statusField, operator: 'IN', value: ALL_STATUSES[level] }]),
-      limit: 500, access_token: cfg.metaToken,
-    }))));
+    chunks.push(...await Promise.all(ranges.slice(i, i + 4).map(([since, until]) =>
+      fetchMetaPages(url, { ...baseParams, time_range: JSON.stringify({ since, until }) }))));
   }
   if (chunks.length === 1) return chunks[0];
   // 같은 캠페인/세트/광고 합치기 (도달은 기간별 합 — 기간이 길면 실제보다 크게 나올 수 있음)
@@ -294,6 +301,9 @@ export default async function handler(req, res) {
     return res.status(500).json({ error: `환경변수 미설정: ${cfg.missing.join(', ')}` });
 
   try {
+    // 지난 기간은 결과가 안 바뀌므로 15분 캐시 (메타 API 호출 한도 보호)
+    const todayKst = new Date(Date.now() + 9 * 3600000).toISOString().slice(0, 10);
+    if (endDate < todayKst && !req.query.debug) res.setHeader('Cache-Control', 's-maxage=900, stale-while-revalidate=3600');
     const t0 = Date.now(); const timing = {};
     const lap = k => { timing[k] = Date.now() - t0; };
     const ga4Token = await getGA4AccessToken();
